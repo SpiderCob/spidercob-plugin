@@ -1,0 +1,25 @@
+{
+  "name": "spidercob",
+  "owner": {
+    "name": "Spidercob",
+    "email": "support@spidercob.com",
+    "url": "https://spidercob.com"
+  },
+  "description": "Local-first secret, PII, and dependency-CVE scanning for Claude Code from Spidercob.",
+  "plugins": [
+    {
+      "name": "spidercob",
+      "source": "./",
+      "description": "Local-first secret, PII, and dependency-CVE scanning for Claude Code, backed by Spidercob's dlp-patterns and dep-scanner engines. Blocks commits containing leaked credentials automatically, and offers an optional ML-scored deep scan via the hosted Spidercob API for fewer false positives.",
+      "version": "0.1.0",
+      "author": {
+        "name": "Spidercob",
+        "email": "support@spidercob.com"
+      },
+      "homepage": "https://spidercob.com",
+      "repository": "https://github.com/SpiderCob/spidercob-plugin",
+      "keywords": ["security", "dlp", "secrets", "pii", "sast", "dependency-scanning", "cve", "pre-commit"],
+      "category": "security"
+    }
+  ]
+}

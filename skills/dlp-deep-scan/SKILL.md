@@ -1,0 +1,15 @@
+---
+name: dlp-deep-scan
+description: Run an ML-scored deep scan (Presidio PII detection + intent classifier, fewer false positives than the local regex scanner) via the hosted Spidercob API. Requires a Spidercob API key. Use only when the user explicitly asks for a deep/hosted scan, not for routine local checks.
+argument-hint: [path-or-text]
+disable-model-invocation: true
+allowed-tools: Bash(python3 ${CLAUDE_SKILL_DIR}/scripts/deep_scan.py *), Bash(pip install spidercob)
+---
+
+## Instructions
+
+1. This calls Spidercob's hosted API and requires `SPIDERCOB_API_KEY` to be set (get one at https://spidercob.com/settings). If it's not set, tell the user and stop — do not ask them to paste the key into chat.
+2. Check the `spidercob` SDK is installed: `python3 -c "import spidercob"`. If missing, run `pip install spidercob`.
+3. Run `python3 ${CLAUDE_SKILL_DIR}/scripts/deep_scan.py $ARGUMENTS` for a file path, or add `--text` if the argument is literal text rather than a path.
+4. Report `highest_severity`, `ai_insight` (CISO-grade analysis), `compliance_alerts` (e.g. PCI-DSS, SOC2), and each finding's `remediation` field — these are the fields the local `dlp-scan` doesn't provide.
+5. This makes a network call and may consume API credits — prefer the local `/dlp-scan` skill for routine checks and reserve this for cases where false-positive rate actually matters (e.g. final review before a compliance audit).
