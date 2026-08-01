@@ -7,7 +7,7 @@ Local-first secret, PII, and dependency-CVE scanning for Claude Code, built on S
 | Component | Type | What it does |
 |---|---|---|
 | `dlp-scan` | skill (`/dlp-scan`) | Scan a file, path, or staged diff for secrets/PII locally via [`dlp-patterns`](https://github.com/SpiderCob/dlp-patterns). |
-| `dep-scan` | skill (`/dep-scan`) | Scan dependency manifests for known CVEs via [`dep-scanner`](https://github.com/SpiderCob/dep-scanner) + OSV.dev. No API key. |
+| `dep-scan` | skill (`/dep-scan`) | Scan dependency manifests for known CVEs via [`dep-scanner`](https://github.com/SpiderCob/osv-scan) + OSV.dev. No API key. |
 | `dlp-deep-scan` | skill (`/dlp-deep-scan`, manual only) | ML-scored scan (Presidio + intent classifier) via the hosted Spidercob API. Requires `SPIDERCOB_API_KEY`. |
 | `dlp-triage` | skill (auto-loaded) | Teaches Claude how to read `context_score` and severity to separate real leaks from false positives. |
 | pre-commit hook | `PreToolUse` hook | Blocks `git commit` when staged files contain secrets, using `dlp-scan --secrets-only`. |
