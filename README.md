@@ -23,8 +23,10 @@ This repo doubles as its own marketplace (`.claude-plugin/marketplace.json` alon
 /plugin install spidercob@spidercob
 ```
 
-To be indexed by community aggregator sites (e.g. claudemarketplaces.com), the repo needs to be public on GitHub — it isn't pushed anywhere yet.
-
 ## Why local-first
 
 The pre-commit hook and the `dlp-scan`/`dep-scan` skills never leave your machine — no network call, no account. `dlp-deep-scan` is opt-in for when you want Spidercob's ML classifiers (fewer false positives, CISO-grade remediation text, compliance tagging) and are willing to send the content to the hosted API.
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
