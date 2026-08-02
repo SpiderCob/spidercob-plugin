@@ -20,9 +20,20 @@ if [ -z "$staged" ]; then
   exit 0
 fi
 
+# Lockfiles are auto-generated and full of base64 integrity hashes that
+# pattern-match dlp-patterns' secret regexes (e.g. AWS secret keys) —
+# they're never a realistic place for a real leaked credential.
+is_lockfile() {
+  case "$(basename "$1")" in
+    package-lock.json|yarn.lock|pnpm-lock.yaml|Cargo.lock|poetry.lock|Pipfile.lock|go.sum|composer.lock) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 findings=""
 while IFS= read -r f; do
   [ -f "$f" ] || continue
+  is_lockfile "$f" && continue
   if ! out=$(dlp-scan --secrets-only "$f" 2>/dev/null); then
     findings="${findings}${out}"$'\n'
   fi
