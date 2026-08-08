@@ -1,6 +1,6 @@
 {
   "name": "spidercob",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Local-first secret, PII, and dependency-CVE scanning for Claude Code, backed by Spidercob's dlp-patterns and dep-scanner engines. Blocks commits containing leaked credentials automatically, and offers an optional ML-scored deep scan via the hosted Spidercob API for fewer false positives.",
   "author": {
     "name": "Spidercob",
