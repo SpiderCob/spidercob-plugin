@@ -24,6 +24,19 @@ if ! command -v dlp-scan >/dev/null 2>&1; then
   exit 1
 fi
 
+# dlp-patterns >= 0.3.0 gates its own exit code on context_score via
+# --min-confidence (the engine already computes this to separate real
+# secrets from doc/test fixtures — see the dlp-triage skill). Prefer that
+# over hand-rolling the same threshold with jq: it's the single source of
+# truth and fixes every other dlp-scan consumer too, not just this hook.
+# Feature-detected rather than assumed, so this hook still works correctly
+# — falling back to the old jq-based threshold, not silently skipping
+# scanning — against any dlp-patterns installed before 0.3.0.
+has_min_confidence=0
+if dlp-scan --help 2>/dev/null | grep -q -- '--min-confidence'; then
+  has_min_confidence=1
+fi
+
 staged=$(git diff --cached --name-only --diff-filter=ACM 2>/dev/null || true)
 if [ -z "$staged" ]; then
   exit 0
@@ -46,21 +59,28 @@ while IFS= read -r f; do
   added=$(git diff --cached --no-color --unified=0 -- "$f" 2>/dev/null | grep -E '^\+' | grep -vE '^\+\+\+' | cut -c2-)
   [ -z "$added" ] && continue
 
+  if [ "$has_min_confidence" = "1" ]; then
+    if ! out=$(printf '%s\n' "$added" | dlp-scan --secrets-only --min-confidence 0.5 2>/dev/null); then
+      findings="${findings}=== ${f} ===
+${out}
+"
+    fi
+    continue
+  fi
+
+  # Fallback for dlp-patterns < 0.3.0 (no --min-confidence yet): replicate
+  # the same context_score >= 0.5 threshold by hand via --json + jq. Gate
+  # on context_score, not just severity — matching this same plugin's own
+  # dlp-triage skill ("context_score < 0.3, keywords like example/
+  # placeholder/test/fixture -> likely false positive").
   json=$(printf '%s\n' "$added" | dlp-scan --secrets-only --json 2>/dev/null) || true
   [ -z "$json" ] && continue
 
-  # Gate on context_score, not just severity — matching this same plugin's
-  # own dlp-triage skill ("context_score < 0.3, keywords like example/
-  # placeholder/test/fixture -> likely false positive"). A finding whose
-  # regex+entropy match sits next to "example"/"test"/"fixture"/a code
-  # fence scores low and is a doc/test fixture, not a live credential; one
-  # that sits next to "production"/"deploy"/"prod-db" scores high and
-  # blocks. 0.5 errs toward blocking on ambiguous cases.
-  high=$(echo "$json" | jq '[.CRITICAL[]?, .HIGH[]?] | map(select(.context_score > 0.5)) | length')
-  low_count=$(echo "$json" | jq '[.CRITICAL[]?, .HIGH[]?] | map(select(.context_score <= 0.5)) | length')
+  high=$(echo "$json" | jq '[.CRITICAL[]?, .HIGH[]?] | map(select(.context_score >= 0.5)) | length')
+  low_count=$(echo "$json" | jq '[.CRITICAL[]?, .HIGH[]?] | map(select(.context_score < 0.5)) | length')
 
   if [ "$high" -gt 0 ]; then
-    summary=$(echo "$json" | jq -r '[.CRITICAL[]?, .HIGH[]?] | map(select(.context_score > 0.5)) | .[] | "  \(.type)  value=\(.value)  context_score=\(.context_score)"')
+    summary=$(echo "$json" | jq -r '[.CRITICAL[]?, .HIGH[]?] | map(select(.context_score >= 0.5)) | .[] | "  \(.type)  value=\(.value)  context_score=\(.context_score)"')
     findings="${findings}=== ${f} ===
 ${summary}
 "
