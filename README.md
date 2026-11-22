@@ -1,5 +1,7 @@
 # spidercob (Claude Code plugin)
 
+> Part of **[Spidercob](https://github.com/SpiderCob/spidercob-gateway)**, open-source guardrails for AI agents.
+
 Local-first secret, PII, and dependency-CVE scanning for Claude Code, built on Spidercob's open-source scanning engines. No account or API key required for the core scans — everything runs on your machine.
 
 ## What's included
