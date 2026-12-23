@@ -11,10 +11,7 @@
 # commit trips the block — same fix already applied to security-scan.yml
 # for this exact false-positive class.
 #
-# Fails closed: Claude Code treats any PreToolUse exit code other than 0 or
-# 2 as a non-blocking error and lets the commit run, so every unexpected
-# failure (missing/crashing scanner, failing pipeline under set -e) must
-# exit 2 to block the commit rather than exit 1 and silently skip the scan.
+# Exit 2 blocks on unexpected errors even without onFailure support.
 set -euo pipefail
 
 block() {
@@ -23,19 +20,37 @@ block() {
 }
 trap 'block "unexpected error at line $LINENO"' ERR
 
-input=$(cat)
-if ! command -v jq >/dev/null 2>&1; then
-  grep -qE 'git commit' <<<"$input" || exit 0
-  block "jq not found — install jq to enable pre-commit secret scanning"
-fi
-command=$(jq -r '.tool_input.command // ""' <<<"$input")
-
-if ! echo "$command" | grep -qE '(^|&&|;|\|)\s*git commit'; then
+deny_scan_error() {
+  # Only pass fixed, JSON-safe messages: this also runs without jq.
+  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"spidercob: %s"}}\n' "$1"
   exit 0
+}
+
+if ! command -v jq >/dev/null 2>&1; then
+  deny_scan_error "Cannot read the hook payload: jq is missing from PATH. Install jq to enable pre-commit secret scanning."
 fi
 
+if ! command=$(jq -ers '
+  if length == 1 and (.[0].tool_input.command | type == "string")
+  then .[0].tool_input.command
+  else empty
+  end
+' 2>/dev/null); then
+  deny_scan_error "Cannot read the hook payload: expected a single JSON object with a string tool_input.command."
+fi
+
+grep -qE '(^|&&|;|\|)\s*git commit' <<<"$command" || {
+  if [ "$?" -eq 1 ]; then
+    exit 0
+  fi
+  deny_scan_error "Cannot check whether the Bash command is a git commit."
+}
+
+if ! command -v git >/dev/null 2>&1; then
+  deny_scan_error "Cannot scan staged changes: git is missing from PATH. Install Git to enable pre-commit secret scanning."
+fi
 if ! command -v dlp-scan >/dev/null 2>&1; then
-  block "dlp-scan not found — install with 'pip install dlp-patterns' to enable pre-commit secret scanning"
+  deny_scan_error "Cannot scan staged changes: dlp-scan is missing from PATH. Install it with 'pip install dlp-patterns'."
 fi
 
 # dlp-patterns >= 0.3.0 gates its own exit code on context_score via
@@ -47,7 +62,8 @@ fi
 # — falling back to the old jq-based threshold, not silently skipping
 # scanning — against any dlp-patterns installed before 0.3.0.
 has_min_confidence=0
-if dlp-scan --help 2>/dev/null | grep -q -- '--min-confidence'; then
+help=$(dlp-scan --help 2>/dev/null) || deny_scan_error "Cannot run dlp-scan. Check the dlp-patterns installation."
+if [[ "$help" == *--min-confidence* ]]; then
   has_min_confidence=1
 fi
 
@@ -65,23 +81,27 @@ is_lockfile() {
 # a file (not process substitution) so a git failure can still block.
 staged_list=$(mktemp)
 trap 'rm -f "$staged_list"' EXIT
-git diff --cached --name-only -z --diff-filter=ACM >"$staged_list" \
-  || block "git diff --cached failed"
+git diff --cached --name-only -z --diff-filter=ACM >"$staged_list" 2>/dev/null \
+  || deny_scan_error "Git could not list staged changes."
 
 findings=""
 # Scan the index (what git commit records), not the working tree.
 while IFS= read -r -d '' f; do
   is_lockfile "$f" && continue
-  diff=$(git diff --cached --no-color --no-ext-diff --unified=0 -- "$f") \
-    || block "git diff failed for ${f}"
-  added=$(printf '%s\n' "$diff" | { grep -E '^\+' || true; } | { grep -vE '^\+\+\+' || true; } | cut -c2-)
+  diff=$(git --literal-pathspecs diff --cached --no-color --no-ext-diff --unified=0 -- "$f" 2>/dev/null) \
+    || deny_scan_error "Git could not read a staged diff."
+  added=$(sed -n -e '/^+++/d' -e 's/^+//p' <<<"$diff")
   [ -z "$added" ] && continue
 
   if [ "$has_min_confidence" = "1" ]; then
-    if ! out=$(printf '%s\n' "$added" | dlp-scan --secrets-only --min-confidence 0.5 2>/dev/null); then
+    if out=$(printf '%s\n' "$added" | dlp-scan --secrets-only --min-confidence 0.5 2>/dev/null); then
+      continue
+    elif [ "$?" -eq 1 ] && [ -n "$out" ]; then
       findings="${findings}=== ${f} ===
 ${out}
 "
+    else
+      deny_scan_error "dlp-scan failed to scan a staged diff. Check the dlp-patterns installation."
     fi
     continue
   fi
@@ -91,13 +111,12 @@ ${out}
   # on context_score, not just severity — matching this same plugin's own
   # dlp-triage skill ("context_score < 0.3, keywords like example/
   # placeholder/test/fixture -> likely false positive").
-  json=$(printf '%s\n' "$added" | dlp-scan --secrets-only --json 2>/dev/null) \
-    || block "dlp-scan failed while scanning ${f}"
-  echo "$json" | jq -e 'type == "object"' >/dev/null 2>&1 \
-    || block "dlp-scan returned unparseable output for ${f}"
+  json=$(printf '%s\n' "$added" | dlp-scan --secrets-only --json 2>/dev/null) ||
+    deny_scan_error "dlp-scan failed to scan a staged diff. Check the dlp-patterns installation."
 
-  high=$(echo "$json" | jq '[.CRITICAL[]?, .HIGH[]?] | map(select(.context_score >= 0.5)) | length')
-  low_count=$(echo "$json" | jq '[.CRITICAL[]?, .HIGH[]?] | map(select(.context_score < 0.5)) | length')
+  high=$(jq -es 'select(length == 1) | .[0] | objects | [.CRITICAL[]?, .HIGH[]?] | map(select(.context_score >= 0.5)) | length' <<<"$json" 2>/dev/null) ||
+    deny_scan_error "dlp-scan did not return a valid JSON result."
+  low_count=$(jq '[.CRITICAL[]?, .HIGH[]?] | map(select(.context_score < 0.5)) | length' <<<"$json")
 
   if [ "$high" -gt 0 ]; then
     summary=$(echo "$json" | jq -r '[.CRITICAL[]?, .HIGH[]?] | map(select(.context_score >= 0.5)) | .[] | "  \(.type)  value=\(.value)  context_score=\(.context_score)"')
