@@ -26,7 +26,7 @@ class PreCommitScanTest(unittest.TestCase):
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": os.devnull,
         }
-        for tool in ("git", "jq", "grep", "basename", "cut"):
+        for tool in ("git", "jq", "grep", "basename", "sed"):
             source = shutil.which(tool)
             self.assertIsNotNone(source, f"Tests require {tool}")
             (self.bin / tool).symlink_to(source)
@@ -101,6 +101,14 @@ class PreCommitScanTest(unittest.TestCase):
 
     def test_empty_staging_area(self):
         self.assertEqual(self.run_hook(), "")
+
+    def test_staged_empty_file(self):
+        (self.repo / "empty.txt").touch()
+        self.git("add", "empty.txt")
+        self.assertEqual(self.run_hook(), "")
+
+        self.stage("synthetic-secret-marker")
+        self.assert_denial(self.run_hook(), "Synthetic secret finding")
 
     def test_clean_commit(self):
         self.stage("normal text")

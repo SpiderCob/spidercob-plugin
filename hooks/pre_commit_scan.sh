@@ -79,7 +79,7 @@ while IFS= read -r f; do
   [ -f "$f" ] || continue
   is_lockfile "$f" && continue
   diff=$(git diff --cached --no-color --unified=0 -- "$f" 2>/dev/null) || deny_scan_error "Git could not read a staged diff."
-  added=$(printf '%s\n' "$diff" | grep -E '^\+' | grep -vE '^\+\+\+' | cut -c2-)
+  added=$(sed -n -e '/^+++/d' -e 's/^+//p' <<<"$diff")
   [ -z "$added" ] && continue
 
   if [ "$has_min_confidence" = "1" ]; then
