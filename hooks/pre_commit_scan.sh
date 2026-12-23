@@ -10,7 +10,15 @@
 # Diff-scoping means only genuinely *new* secret-looking content in this
 # commit trips the block — same fix already applied to security-scan.yml
 # for this exact false-positive class.
+#
+# Exit 2 blocks on unexpected errors even without onFailure support.
 set -euo pipefail
+
+block() {
+  echo "spidercob: $1 — commit blocked (pre-commit secret scan could not complete)." >&2
+  exit 2
+}
+trap 'block "unexpected error at line $LINENO"' ERR
 
 deny_scan_error() {
   # Only pass fixed, JSON-safe messages: this also runs without jq.
@@ -59,11 +67,6 @@ if [[ "$help" == *--min-confidence* ]]; then
   has_min_confidence=1
 fi
 
-staged=$(git diff --cached --name-only --diff-filter=ACM 2>/dev/null) || deny_scan_error "Git could not list staged changes."
-if [ -z "$staged" ]; then
-  exit 0
-fi
-
 # Lockfiles are auto-generated and full of base64 integrity hashes that
 # pattern-match dlp-patterns' secret regexes (e.g. AWS secret keys) —
 # they're never a realistic place for a real leaked credential.
@@ -74,11 +77,19 @@ is_lockfile() {
   esac
 }
 
+# NUL-separated so quoted/unusual paths aren't silently skipped. Written to
+# a file (not process substitution) so a git failure can still block.
+staged_list=$(mktemp)
+trap 'rm -f "$staged_list"' EXIT
+git diff --cached --name-only -z --diff-filter=ACM >"$staged_list" 2>/dev/null \
+  || deny_scan_error "Git could not list staged changes."
+
 findings=""
-while IFS= read -r f; do
-  [ -f "$f" ] || continue
+# Scan the index (what git commit records), not the working tree.
+while IFS= read -r -d '' f; do
   is_lockfile "$f" && continue
-  diff=$(git diff --cached --no-color --unified=0 -- "$f" 2>/dev/null) || deny_scan_error "Git could not read a staged diff."
+  diff=$(git --literal-pathspecs diff --cached --no-color --no-ext-diff --unified=0 -- "$f" 2>/dev/null) \
+    || deny_scan_error "Git could not read a staged diff."
   added=$(sed -n -e '/^+++/d' -e 's/^+//p' <<<"$diff")
   [ -z "$added" ] && continue
 
@@ -115,7 +126,7 @@ ${summary}
   elif [ "$low_count" -gt 0 ]; then
     echo "spidercob: note — ${f} has ${low_count} secret-shaped match(es) with low context_score (looks like a doc/test fixture) — not blocking." >&2
   fi
-done <<< "$staged"
+done <"$staged_list"
 
 if [ -n "$findings" ]; then
   reason=$(printf 'spidercob: high-confidence secrets detected in newly added lines — commit blocked.\n\n%s\nRemove the secret, or run `dlp-scan --redact <file>` before committing.' "$findings")

@@ -26,7 +26,7 @@ class PreCommitScanTest(unittest.TestCase):
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": os.devnull,
         }
-        for tool in ("git", "jq", "grep", "basename", "sed"):
+        for tool in ("git", "jq", "grep", "basename", "sed", "mktemp", "rm"):
             source = shutil.which(tool)
             self.assertIsNotNone(source, f"Tests require {tool}")
             (self.bin / tool).symlink_to(source)
@@ -116,6 +116,14 @@ class PreCommitScanTest(unittest.TestCase):
 
     def test_secret_in_commit(self):
         self.stage("synthetic-secret-marker")
+        self.assert_denial(self.run_hook(), "Synthetic secret finding")
+
+    def test_secret_in_staged_file_with_unusual_name(self):
+        name = ":(glob)odd\né name.txt"
+        path = self.repo / name
+        path.write_text("synthetic-secret-marker\n", encoding="utf-8")
+        self.git("--literal-pathspecs", "add", "--", name)
+        path.unlink()
         self.assert_denial(self.run_hook(), "Synthetic secret finding")
 
     def test_scanner_crash(self):
