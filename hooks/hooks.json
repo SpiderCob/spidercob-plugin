@@ -1,5 +1,5 @@
 {
-  "description": "Before any `git commit` runs, scans staged files with dlp-patterns (local, no network call) and blocks the commit if secrets or credentials are found.",
+  "description": "Scans staged changes before `git commit` and blocks the commit if secrets or credentials are found or the hook cannot complete.",
   "hooks": {
     "PreToolUse": [
       {
@@ -8,7 +8,8 @@
           {
             "type": "command",
             "if": "Bash(git commit*)",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/pre_commit_scan.sh\""
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/pre_commit_scan.sh\"",
+            "onFailure": "block"
           }
         ]
       }

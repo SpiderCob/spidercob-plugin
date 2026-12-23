@@ -25,6 +25,26 @@ This repo doubles as its own marketplace (`.claude-plugin/marketplace.json` alon
 /plugin install spidercob@spidercob
 ```
 
+### Pre-commit hook setup
+
+The Claude Code hook needs Bash, Git, `jq`, and `dlp-scan` (installed with
+`pip install 'dlp-patterns>=0.2.0'`) on Claude Code's `PATH`. Before starting
+Claude Code, run this check in the same shell you will launch it from:
+
+```sh
+for tool in bash git jq dlp-scan; do
+  command -v "$tool" || printf 'Missing from PATH: %s\n' "$tool" >&2
+done
+```
+
+Install any missing tools before committing through Claude Code. The hook
+denies commits it cannot scan rather than treating a failed scan as clean.
+Use Claude Code v2.1.295 or later for `onFailure: "block"`, which also blocks
+the tool call if the hook cannot start or fails unexpectedly.
+
+Run the hook regression tests with `python3 -m unittest discover -s tests -v`.
+They use a mock scanner, so `dlp-scan` does not need to be installed for tests.
+
 ## Why local-first
 
 The pre-commit hook and `dlp-scan` never leave your machine and make no network call. `dep-scan` doesn't need an account or API key, but it does query the free public OSV.dev database over the network to look up CVEs — no code or file content is sent, only package name/version pairs. `dlp-deep-scan` is opt-in for when you want Spidercob's ML classifiers (fewer false positives, CISO-grade remediation text, compliance tagging) and are willing to send the content to the hosted API.

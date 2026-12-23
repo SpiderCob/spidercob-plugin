@@ -12,16 +12,37 @@
 # for this exact false-positive class.
 set -euo pipefail
 
-input=$(cat)
-command=$(jq -r '.tool_input.command // ""' <<<"$input")
-
-if ! echo "$command" | grep -qE '(^|&&|;|\|)\s*git commit'; then
+deny_scan_error() {
+  # Only pass fixed, JSON-safe messages: this also runs without jq.
+  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"spidercob: %s"}}\n' "$1"
   exit 0
+}
+
+if ! command -v jq >/dev/null 2>&1; then
+  deny_scan_error "Cannot read the hook payload: jq is missing from PATH. Install jq to enable pre-commit secret scanning."
 fi
 
+if ! command=$(jq -ers '
+  if length == 1 and (.[0].tool_input.command | type == "string")
+  then .[0].tool_input.command
+  else empty
+  end
+' 2>/dev/null); then
+  deny_scan_error "Cannot read the hook payload: expected a single JSON object with a string tool_input.command."
+fi
+
+grep -qE '(^|&&|;|\|)\s*git commit' <<<"$command" || {
+  if [ "$?" -eq 1 ]; then
+    exit 0
+  fi
+  deny_scan_error "Cannot check whether the Bash command is a git commit."
+}
+
+if ! command -v git >/dev/null 2>&1; then
+  deny_scan_error "Cannot scan staged changes: git is missing from PATH. Install Git to enable pre-commit secret scanning."
+fi
 if ! command -v dlp-scan >/dev/null 2>&1; then
-  echo "spidercob: dlp-scan not found — install with 'pip install dlp-patterns' to enable pre-commit secret scanning." >&2
-  exit 1
+  deny_scan_error "Cannot scan staged changes: dlp-scan is missing from PATH. Install it with 'pip install dlp-patterns'."
 fi
 
 # dlp-patterns >= 0.3.0 gates its own exit code on context_score via
@@ -33,11 +54,12 @@ fi
 # — falling back to the old jq-based threshold, not silently skipping
 # scanning — against any dlp-patterns installed before 0.3.0.
 has_min_confidence=0
-if dlp-scan --help 2>/dev/null | grep -q -- '--min-confidence'; then
+help=$(dlp-scan --help 2>/dev/null) || deny_scan_error "Cannot run dlp-scan. Check the dlp-patterns installation."
+if [[ "$help" == *--min-confidence* ]]; then
   has_min_confidence=1
 fi
 
-staged=$(git diff --cached --name-only --diff-filter=ACM 2>/dev/null || true)
+staged=$(git diff --cached --name-only --diff-filter=ACM 2>/dev/null) || deny_scan_error "Git could not list staged changes."
 if [ -z "$staged" ]; then
   exit 0
 fi
@@ -56,14 +78,19 @@ findings=""
 while IFS= read -r f; do
   [ -f "$f" ] || continue
   is_lockfile "$f" && continue
-  added=$(git diff --cached --no-color --unified=0 -- "$f" 2>/dev/null | grep -E '^\+' | grep -vE '^\+\+\+' | cut -c2-)
+  diff=$(git diff --cached --no-color --unified=0 -- "$f" 2>/dev/null) || deny_scan_error "Git could not read a staged diff."
+  added=$(printf '%s\n' "$diff" | grep -E '^\+' | grep -vE '^\+\+\+' | cut -c2-)
   [ -z "$added" ] && continue
 
   if [ "$has_min_confidence" = "1" ]; then
-    if ! out=$(printf '%s\n' "$added" | dlp-scan --secrets-only --min-confidence 0.5 2>/dev/null); then
+    if out=$(printf '%s\n' "$added" | dlp-scan --secrets-only --min-confidence 0.5 2>/dev/null); then
+      continue
+    elif [ "$?" -eq 1 ] && [ -n "$out" ]; then
       findings="${findings}=== ${f} ===
 ${out}
 "
+    else
+      deny_scan_error "dlp-scan failed to scan a staged diff. Check the dlp-patterns installation."
     fi
     continue
   fi
@@ -73,11 +100,12 @@ ${out}
   # on context_score, not just severity — matching this same plugin's own
   # dlp-triage skill ("context_score < 0.3, keywords like example/
   # placeholder/test/fixture -> likely false positive").
-  json=$(printf '%s\n' "$added" | dlp-scan --secrets-only --json 2>/dev/null) || true
-  [ -z "$json" ] && continue
+  json=$(printf '%s\n' "$added" | dlp-scan --secrets-only --json 2>/dev/null) ||
+    deny_scan_error "dlp-scan failed to scan a staged diff. Check the dlp-patterns installation."
 
-  high=$(echo "$json" | jq '[.CRITICAL[]?, .HIGH[]?] | map(select(.context_score >= 0.5)) | length')
-  low_count=$(echo "$json" | jq '[.CRITICAL[]?, .HIGH[]?] | map(select(.context_score < 0.5)) | length')
+  high=$(jq -es 'select(length == 1) | .[0] | objects | [.CRITICAL[]?, .HIGH[]?] | map(select(.context_score >= 0.5)) | length' <<<"$json" 2>/dev/null) ||
+    deny_scan_error "dlp-scan did not return a valid JSON result."
+  low_count=$(jq '[.CRITICAL[]?, .HIGH[]?] | map(select(.context_score < 0.5)) | length' <<<"$json")
 
   if [ "$high" -gt 0 ]; then
     summary=$(echo "$json" | jq -r '[.CRITICAL[]?, .HIGH[]?] | map(select(.context_score >= 0.5)) | .[] | "  \(.type)  value=\(.value)  context_score=\(.context_score)"')
