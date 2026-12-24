@@ -39,6 +39,18 @@ if ! command=$(jq -ers '
   deny_scan_error "Cannot read the hook payload: expected a single JSON object with a string tool_input.command."
 fi
 
+track_cd() {
+  local i=1
+  [[ ${words[1]:-} != -- ]] || i=2
+  if (( ${#words[@]} != i + 1 )) ||
+    [[ -z ${words[i]} || ${words[i]} == - || ( $i == 1 && ${words[i]} == -* ) ]] ||
+    (( expansions[i] )); then
+    cwd_unresolved=1
+    return
+  fi
+  cwd_args+=(-C "${words[i]}")
+}
+
 scan_command() {
   local -a git_args=()
   local i=1 unresolved=0 arg
@@ -47,10 +59,13 @@ scan_command() {
     arg=${words[i]}
     case "$arg" in
       commit)
+        if (( cwd_unresolved )); then
+          deny_scan_error "Cannot resolve the Git repository after a cd command."
+        fi
         if (( unresolved )); then
           deny_scan_error "Cannot resolve the Git repository from shell expansions in Git options."
         fi
-        scan_staged ${git_args[@]+"${git_args[@]}"}
+        scan_staged ${cwd_args[@]+"${cwd_args[@]}"} ${git_args[@]+"${git_args[@]}"}
         return 0
         ;;
       -C|--git-dir|--work-tree|--namespace|--attr-source|--shallow-file|--super-prefix)
@@ -82,8 +97,8 @@ scan_command() {
 
 # Read literal shell words without running the proposed command or expanding its arguments.
 scan_commands() {
-  local -a words=() expansions=()
-  local i ch quote='' word='' in_word=0 expansion=0
+  local -a words=() expansions=() cwd_args=()
+  local i ch quote='' word='' in_word=0 expansion=0 cwd_unresolved=0 previous_separator=''
   for (( i=0; i < ${#command}; i++ )); do
     ch=${command:i:1}
     if [[ $quote == "'" ]]; then
@@ -120,7 +135,23 @@ scan_commands() {
           word='' in_word=0 expansion=0
         fi
         case "$ch" in
-          $'\n'|';'|'&'|'|') scan_command; words=() expansions=() ;;
+          $'\n'|';'|'&'|'|')
+            if [[ $ch == [\&\|] && ${command:i+1:1} == "$ch" ]]; then
+              ch+=$ch
+              i=$((i + 1))
+            fi
+            if [[ ${words[0]:-} == cd ]]; then
+              case "$previous_separator:$ch" in
+                '|:'*|*':&'|*':|') ;;
+                '||:'*|*':||') cwd_unresolved=1 ;;
+                *) track_cd ;;
+              esac
+            else
+              scan_command
+            fi
+            if (( ${#words[@]} )) || [[ $ch != $'\n' ]]; then previous_separator=$ch; fi
+            words=() expansions=()
+            ;;
         esac
         ;;
       '#')

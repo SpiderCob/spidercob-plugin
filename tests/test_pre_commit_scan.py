@@ -153,6 +153,34 @@ class PreCommitScanTest(unittest.TestCase):
             "Cannot resolve the Git repository",
         )
 
+    def test_commit_after_cd_uses_the_new_directory(self):
+        parent = self.repo.parent
+        target = parent / "other repo"
+        target.mkdir()
+        quoted = shlex.quote(str(target))
+        self.git("-C", str(target), "init", "-q")
+        self.stage("synthetic-secret-marker")
+        self.assertEqual(self.run_command(f"cd {quoted} && git commit -m example"), "")
+
+        self.stage("normal text")
+        (target / "secret.txt").write_text("synthetic-secret-marker\n")
+        self.git("-C", str(target), "add", "secret.txt")
+        for command in (
+            f"cd -- {quoted} && git commit -m example",
+            "cd .. && cd 'other repo'; git commit -m example",
+            "cd .. &&\n git -C 'other repo' commit -m example",
+        ):
+            with self.subTest(command=command):
+                self.assert_denial(self.run_command(command), "=== secret.txt ===")
+
+    def test_commit_after_unresolved_cd(self):
+        for cd in ('cd "$TARGET"', "cd -", "cd", "cd --", "cd -P somewhere"):
+            with self.subTest(cd=cd):
+                self.assert_denial(
+                    self.run_command(f"{cd} && git commit -m example"),
+                    "Cannot resolve the Git repository after a cd command.",
+                )
+
     def test_empty_staging_area(self):
         self.assertEqual(self.run_hook(), "")
 
