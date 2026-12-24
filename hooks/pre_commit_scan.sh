@@ -39,33 +39,185 @@ if ! command=$(jq -ers '
   deny_scan_error "Cannot read the hook payload: expected a single JSON object with a string tool_input.command."
 fi
 
-grep -qE '(^|&&|;|\|)\s*git commit' <<<"$command" || {
-  if [ "$?" -eq 1 ]; then
-    exit 0
+track_cd() {
+  local i=1
+  [[ ${words[1]:-} != -- ]] || i=2
+  if (( ${#words[@]} != i + 1 )) ||
+    [[ -z ${words[i]} || ${words[i]} == - || ( $i == 1 && ${words[i]} == -* ) ]] ||
+    (( expansions[i] )); then
+    cwd_unresolved=1
+    return
   fi
-  deny_scan_error "Cannot check whether the Bash command is a git commit."
+  cwd_args+=(-C "${words[i]}")
 }
 
-if ! command -v git >/dev/null 2>&1; then
-  deny_scan_error "Cannot scan staged changes: git is missing from PATH. Install Git to enable pre-commit secret scanning."
-fi
-if ! command -v dlp-scan >/dev/null 2>&1; then
-  deny_scan_error "Cannot scan staged changes: dlp-scan is missing from PATH. Install it with 'pip install dlp-patterns'."
-fi
+scan_command() {
+  local -a git_args=()
+  local i=1 unresolved=0 arg
+  [[ ${words[0]:-} == git ]] || return 0
+  while (( i < ${#words[@]} )); do
+    arg=${words[i]}
+    case "$arg" in
+      commit)
+        if (( cwd_unresolved )); then
+          deny_scan_error "Cannot resolve the Git repository after a cd command."
+        fi
+        if (( unresolved )); then
+          deny_scan_error "Cannot resolve the Git repository from shell expansions in Git options."
+        fi
+        scan_staged ${cwd_args[@]+"${cwd_args[@]}"} ${git_args[@]+"${git_args[@]}"}
+        return 0
+        ;;
+      -C|--git-dir|--work-tree|--namespace|--attr-source|--shallow-file|--super-prefix)
+        (( i + 1 < ${#words[@]} )) || return 0
+        git_args+=("$arg" "${words[i+1]}")
+        unresolved=$((unresolved | expansions[i+1]))
+        i=$((i + 1))
+        ;;
+      -C?*)
+        git_args+=(-C "${arg:2}")
+        unresolved=$((unresolved | expansions[i]))
+        ;;
+      --git-dir=*|--work-tree=*|--namespace=*|--attr-source=*|--super-prefix=*|--bare|--no-replace-objects|--no-lazy-fetch)
+        git_args+=("$arg")
+        unresolved=$((unresolved | expansions[i]))
+        ;;
+      -c)
+        (( i + 1 < ${#words[@]} )) || return 0
+        i=$((i + 1))
+        case "${words[i]}" in
+          [Ss][Aa][Ff][Ee].[Dd][Ii][Rr][Ee][Cc][Tt][Oo][Rr][Yy]=*)
+            git_args+=(-c "${words[i]}")
+            unresolved=$((unresolved | expansions[i]))
+            ;;
+        esac
+        ;;
+      -c[Ss][Aa][Ff][Ee].[Dd][Ii][Rr][Ee][Cc][Tt][Oo][Rr][Yy]=*)
+        git_args+=(-c "${arg:2}")
+        unresolved=$((unresolved | expansions[i]))
+        ;;
+      --config-env)
+        (( i + 1 < ${#words[@]} )) || return 0
+        i=$((i + 1))
+        ;;
+      --config-env=*|--exec-path=*|-p|-P|--paginate|--no-pager|--no-advice|--no-optional-locks|\
+      --literal-pathspecs|--no-literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs)
+        ;;
+      *) return 0 ;;
+    esac
+    i=$((i + 1))
+  done
+}
 
-# dlp-patterns >= 0.3.0 gates its own exit code on context_score via
-# --min-confidence (the engine already computes this to separate real
-# secrets from doc/test fixtures — see the dlp-triage skill). Prefer that
-# over hand-rolling the same threshold with jq: it's the single source of
-# truth and fixes every other dlp-scan consumer too, not just this hook.
-# Feature-detected rather than assumed, so this hook still works correctly
-# — falling back to the old jq-based threshold, not silently skipping
-# scanning — against any dlp-patterns installed before 0.3.0.
-has_min_confidence=0
-help=$(dlp-scan --help 2>/dev/null) || deny_scan_error "Cannot run dlp-scan. Check the dlp-patterns installation."
-if [[ "$help" == *--min-confidence* ]]; then
-  has_min_confidence=1
-fi
+# Read literal shell words without running the proposed command or expanding its arguments.
+scan_commands() {
+  local -a words=() expansions=() cwd_args=()
+  local i ch quote='' word='' in_word=0 expansion=0 cwd_unresolved=0 previous_separator=''
+  for (( i=0; i < ${#command}; i++ )); do
+    ch=${command:i:1}
+    if [[ $quote == "'" ]]; then
+      if [[ $ch == "$quote" ]]; then quote=''; else word+=$ch; fi
+      continue
+    fi
+    case "$ch" in
+      \\)
+        i=$((i + 1))
+        ch=${command:i:1}
+        [[ $ch == $'\n' ]] && continue
+        if [[ $quote == '"' && $ch != [\"\$\`\\] ]]; then word+=\\; fi
+        word+=$ch
+        in_word=1
+        ;;
+      '"'|"'")
+        if [[ -z $quote ]]; then
+          quote=$ch
+        elif [[ $ch == "$quote" ]]; then
+          quote=''
+        else
+          word+=$ch
+        fi
+        in_word=1
+        ;;
+      ' '|$'\t'|$'\n'|';'|'&'|'|')
+        if [[ -n $quote ]]; then
+          word+=$ch
+          continue
+        fi
+        if (( in_word )); then
+          words+=("$word")
+          expansions+=("$expansion")
+          word='' in_word=0 expansion=0
+        fi
+        case "$ch" in
+          $'\n'|';'|'&'|'|')
+            if [[ $ch == [\&\|] && ${command:i+1:1} == "$ch" ]]; then
+              ch+=$ch
+              i=$((i + 1))
+            fi
+            if [[ ${words[0]:-} == cd ]]; then
+              case "$previous_separator:$ch" in
+                '|:'*|*':&'|*':|') ;;
+                '||:'*|*':||') cwd_unresolved=1 ;;
+                *) track_cd ;;
+              esac
+            else
+              scan_command
+            fi
+            if (( ${#words[@]} )) || [[ $ch != $'\n' ]]; then previous_separator=$ch; fi
+            words=() expansions=()
+            ;;
+        esac
+        ;;
+      '#')
+        if [[ -z $quote ]] && (( ! in_word )); then
+          while (( i + 1 < ${#command} )) && [[ ${command:i+1:1} != $'\n' ]]; do i=$((i + 1)); done
+        else
+          word+=$ch
+        fi
+        ;;
+      *)
+        case "$ch" in
+          '$'|'`') expansion=1 ;;
+          '~'|'*'|'?'|'['|'{') [[ -n $quote ]] || expansion=1 ;;
+        esac
+        word+=$ch
+        in_word=1
+        ;;
+    esac
+  done
+  if (( in_word )); then
+    words+=("$word")
+    expansions+=("$expansion")
+  fi
+  scan_command
+}
+
+prepare_scan() {
+  if ! command -v git >/dev/null 2>&1; then
+    deny_scan_error "Cannot scan staged changes: git is missing from PATH. Install Git to enable pre-commit secret scanning."
+  fi
+  if ! command -v dlp-scan >/dev/null 2>&1; then
+    deny_scan_error "Cannot scan staged changes: dlp-scan is missing from PATH. Install it with 'pip install dlp-patterns'."
+  fi
+
+  # dlp-patterns >= 0.3.0 gates its own exit code on context_score via
+  # --min-confidence (the engine already computes this to separate real
+  # secrets from doc/test fixtures — see the dlp-triage skill). Prefer that
+  # over hand-rolling the same threshold with jq: it's the single source of
+  # truth and fixes every other dlp-scan consumer too, not just this hook.
+  # Feature-detected rather than assumed, so this hook still works correctly
+  # — falling back to the old jq-based threshold, not silently skipping
+  # scanning — against any dlp-patterns installed before 0.3.0.
+  local help
+  help=$(dlp-scan --help 2>/dev/null) || deny_scan_error "Cannot run dlp-scan. Check the dlp-patterns installation."
+  if [[ "$help" == *--min-confidence* ]]; then
+    has_min_confidence=1
+  fi
+
+  # NUL-separated so unusual paths aren't skipped; a file lets us check Git's exit status.
+  staged_list=$(mktemp)
+  trap 'rm -f "$staged_list"' EXIT
+}
 
 # Lockfiles are auto-generated and full of base64 integrity hashes that
 # pattern-match dlp-patterns' secret regexes (e.g. AWS secret keys) —
@@ -77,56 +229,60 @@ is_lockfile() {
   esac
 }
 
-# NUL-separated so quoted/unusual paths aren't silently skipped. Written to
-# a file (not process substitution) so a git failure can still block.
-staged_list=$(mktemp)
-trap 'rm -f "$staged_list"' EXIT
-git diff --cached --name-only -z --diff-filter=ACM >"$staged_list" 2>/dev/null \
-  || deny_scan_error "Git could not list staged changes."
+scan_staged() {
+  local f diff added out json high low_count summary
+  [[ -n $staged_list ]] || prepare_scan
+  git "$@" diff --cached --no-relative --name-only -z --diff-filter=ACM >"$staged_list" 2>/dev/null \
+    || deny_scan_error "Git could not list staged changes."
 
-findings=""
-# Scan the index (what git commit records), not the working tree.
-while IFS= read -r -d '' f; do
-  is_lockfile "$f" && continue
-  diff=$(git --literal-pathspecs diff --cached --no-color --no-ext-diff --unified=0 -- "$f" 2>/dev/null) \
-    || deny_scan_error "Git could not read a staged diff."
-  added=$(sed -n -e '/^+++/d' -e 's/^+//p' <<<"$diff")
-  [ -z "$added" ] && continue
+  # Scan the index (what git commit records), not the working tree.
+  while IFS= read -r -d '' f; do
+    is_lockfile "$f" && continue
+    diff=$(git "$@" --no-literal-pathspecs diff --cached --no-relative --no-color --no-ext-diff --unified=0 -- ":(top,literal)$f" 2>/dev/null) \
+      || deny_scan_error "Git could not read a staged diff."
+    added=$(sed -n -e '/^+++/d' -e 's/^+//p' <<<"$diff")
+    [ -z "$added" ] && continue
 
-  if [ "$has_min_confidence" = "1" ]; then
-    if out=$(printf '%s\n' "$added" | dlp-scan --secrets-only --min-confidence 0.5 2>/dev/null); then
-      continue
-    elif [ "$?" -eq 1 ] && [ -n "$out" ]; then
-      findings="${findings}=== ${f} ===
+    if [ "$has_min_confidence" = "1" ]; then
+      if out=$(printf '%s\n' "$added" | dlp-scan --secrets-only --min-confidence 0.5 2>/dev/null); then
+        continue
+      elif [ "$?" -eq 1 ] && [ -n "$out" ]; then
+        findings="${findings}=== ${f} ===
 ${out}
 "
-    else
-      deny_scan_error "dlp-scan failed to scan a staged diff. Check the dlp-patterns installation."
+      else
+        deny_scan_error "dlp-scan failed to scan a staged diff. Check the dlp-patterns installation."
+      fi
+      continue
     fi
-    continue
-  fi
 
-  # Fallback for dlp-patterns < 0.3.0 (no --min-confidence yet): replicate
-  # the same context_score >= 0.5 threshold by hand via --json + jq. Gate
-  # on context_score, not just severity — matching this same plugin's own
-  # dlp-triage skill ("context_score < 0.3, keywords like example/
-  # placeholder/test/fixture -> likely false positive").
-  json=$(printf '%s\n' "$added" | dlp-scan --secrets-only --json 2>/dev/null) ||
-    deny_scan_error "dlp-scan failed to scan a staged diff. Check the dlp-patterns installation."
+    # Fallback for dlp-patterns < 0.3.0 (no --min-confidence yet): replicate
+    # the same context_score >= 0.5 threshold by hand via --json + jq. Gate
+    # on context_score, not just severity — matching this same plugin's own
+    # dlp-triage skill ("context_score < 0.3, keywords like example/
+    # placeholder/test/fixture -> likely false positive").
+    json=$(printf '%s\n' "$added" | dlp-scan --secrets-only --json 2>/dev/null) ||
+      deny_scan_error "dlp-scan failed to scan a staged diff. Check the dlp-patterns installation."
 
-  high=$(jq -es 'select(length == 1) | .[0] | objects | [.CRITICAL[]?, .HIGH[]?] | map(select(.context_score >= 0.5)) | length' <<<"$json" 2>/dev/null) ||
-    deny_scan_error "dlp-scan did not return a valid JSON result."
-  low_count=$(jq '[.CRITICAL[]?, .HIGH[]?] | map(select(.context_score < 0.5)) | length' <<<"$json")
+    high=$(jq -es 'select(length == 1) | .[0] | objects | [.CRITICAL[]?, .HIGH[]?] | map(select(.context_score >= 0.5)) | length' <<<"$json" 2>/dev/null) ||
+      deny_scan_error "dlp-scan did not return a valid JSON result."
+    low_count=$(jq '[.CRITICAL[]?, .HIGH[]?] | map(select(.context_score < 0.5)) | length' <<<"$json")
 
-  if [ "$high" -gt 0 ]; then
-    summary=$(echo "$json" | jq -r '[.CRITICAL[]?, .HIGH[]?] | map(select(.context_score >= 0.5)) | .[] | "  \(.type)  value=\(.value)  context_score=\(.context_score)"')
-    findings="${findings}=== ${f} ===
+    if [ "$high" -gt 0 ]; then
+      summary=$(echo "$json" | jq -r '[.CRITICAL[]?, .HIGH[]?] | map(select(.context_score >= 0.5)) | .[] | "  \(.type)  value=\(.value)  context_score=\(.context_score)"')
+      findings="${findings}=== ${f} ===
 ${summary}
 "
-  elif [ "$low_count" -gt 0 ]; then
-    echo "spidercob: note — ${f} has ${low_count} secret-shaped match(es) with low context_score (looks like a doc/test fixture) — not blocking." >&2
-  fi
-done <"$staged_list"
+    elif [ "$low_count" -gt 0 ]; then
+      echo "spidercob: note — ${f} has ${low_count} secret-shaped match(es) with low context_score (looks like a doc/test fixture) — not blocking." >&2
+    fi
+  done <"$staged_list"
+}
+
+has_min_confidence=0
+staged_list=''
+findings=''
+scan_commands
 
 if [ -n "$findings" ]; then
   reason=$(printf 'spidercob: high-confidence secrets detected in newly added lines — commit blocked.\n\n%s\nRemove the secret, or run `dlp-scan --redact <file>` before committing.' "$findings")
