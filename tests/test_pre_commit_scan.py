@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -72,6 +73,9 @@ class PreCommitScanTest(unittest.TestCase):
         self.assertEqual(decision["permissionDecision"], "deny")
         self.assertIn(reason, decision["permissionDecisionReason"])
 
+    def run_command(self, command):
+        return self.run_hook(json.dumps({"tool_input": {"command": command}}))
+
     def stage(self, content):
         (self.repo / "staged.txt").write_text(content + "\n")
         self.git("add", "staged.txt")
@@ -98,6 +102,56 @@ class PreCommitScanTest(unittest.TestCase):
         (self.bin / "dlp-scan").unlink()
         (self.bin / "git").unlink()
         self.assertEqual(self.run_hook(payload), "")
+
+    def test_commit_named_subcommands_are_not_scanned(self):
+        self.stage("synthetic-secret-marker")
+        for command in (
+            "git commit-graph verify",
+            "git -C . --no-pager commit-graph verify",
+            "git commit-tree HEAD^{tree}",
+            "git -C commit status",
+            "git -c commit status",
+            'echo "nothing; git commit -m example"',
+            "true # git commit -m example",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_command(command), "")
+
+    def test_commit_in_other_repository(self):
+        target = self.repo.parent / "parent dir" / "repo; name"
+        target.mkdir(parents=True)
+        relative = shlex.quote(str(target.relative_to(self.repo.parent)))
+        quoted = shlex.quote(str(target))
+        self.git("-C", str(target), "init", "-q")
+        self.assertEqual(self.run_command(f"git -C {quoted} commit -m example"), "")
+
+        self.stage("synthetic-secret-marker")
+        self.assertEqual(self.run_command(f"git -C {quoted} commit -m example"), "")
+        self.stage("normal text")
+        (target / "secret.txt").write_text("synthetic-secret-marker\n")
+        self.git("-C", str(target), "add", "secret.txt")
+        (target / "subdir").mkdir()
+
+        for command in (
+            f"git -C {quoted} commit -m example",
+            f"git -C{quoted} commit -m example",
+            f"git -C .. -C {relative} -C '' -C subdir commit -m example",
+            f"true && git --no-pager -C {quoted} -c 'user.name=Example User' commit -m example",
+            f"git --git-dir={quoted}/.git --work-tree {quoted} commit -m example",
+            f"git commit -m 'first message'\ngit -C {quoted} commit -m 'second; message'",
+        ):
+            with self.subTest(command=command):
+                self.assert_denial(self.run_command(command), "=== secret.txt ===")
+
+    def test_commit_with_invalid_target(self):
+        self.assert_denial(
+            self.run_command("git -C missing commit -m example"),
+            "Git could not list staged changes.",
+        )
+        self.assert_denial(
+            self.run_command('git -C "$TARGET" commit -m example'),
+            "Cannot resolve the Git repository",
+        )
 
     def test_empty_staging_area(self):
         self.assertEqual(self.run_hook(), "")
