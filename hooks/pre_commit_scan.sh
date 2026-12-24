@@ -82,7 +82,21 @@ scan_command() {
         git_args+=("$arg")
         unresolved=$((unresolved | expansions[i]))
         ;;
-      -c|--config-env)
+      -c)
+        (( i + 1 < ${#words[@]} )) || return 0
+        i=$((i + 1))
+        case "${words[i]}" in
+          [Ss][Aa][Ff][Ee].[Dd][Ii][Rr][Ee][Cc][Tt][Oo][Rr][Yy]=*)
+            git_args+=(-c "${words[i]}")
+            unresolved=$((unresolved | expansions[i]))
+            ;;
+        esac
+        ;;
+      -c[Ss][Aa][Ff][Ee].[Dd][Ii][Rr][Ee][Cc][Tt][Oo][Rr][Yy]=*)
+        git_args+=(-c "${arg:2}")
+        unresolved=$((unresolved | expansions[i]))
+        ;;
+      --config-env)
         (( i + 1 < ${#words[@]} )) || return 0
         i=$((i + 1))
         ;;

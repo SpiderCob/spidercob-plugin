@@ -181,6 +181,29 @@ class PreCommitScanTest(unittest.TestCase):
                     "Cannot resolve the Git repository after a cd command.",
                 )
 
+    def test_safe_directory_config_is_forwarded_to_both_git_diffs(self):
+        self.stage("synthetic-secret-marker")
+        git = self.bin / "git"
+        real_git = shlex.quote(str(git.readlink()))
+        git.unlink()
+        git.write_text(
+            f"#!{BASH}\n"
+            '[[ "$1" == -c && "$2" == "safe.directory=$PWD" ]] || exit 91\n'
+            'shift 2\n'
+            '[[ "$1" == diff || "$1" == --no-literal-pathspecs ]] || exit 92\n'
+            f'exec {real_git} "$@"\n'
+        )
+        git.chmod(0o755)
+        config = shlex.quote(f"safe.directory={self.repo}")
+        for option in (f"-c {config}", f"-c{config}"):
+            with self.subTest(option=option):
+                output = self.run_command(f"git {option} -c diff.external=false commit -m example")
+                self.assert_denial(output, "Synthetic secret finding")
+        self.assert_denial(
+            self.run_command('git -c "safe.directory=$TARGET" commit -m example'),
+            "Cannot resolve the Git repository from shell expansions in Git options.",
+        )
+
     def test_empty_staging_area(self):
         self.assertEqual(self.run_hook(), "")
 
