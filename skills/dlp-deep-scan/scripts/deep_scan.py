@@ -30,8 +30,19 @@ def main() -> int:
     client = Client(api_key=api_key)
     result = client.scan(args.target) if args.text else client.scan_file(args.target)
 
-    print(json.dumps(result.to_dict(), default=str, indent=2))
-    return 1 if result.highest_severity == "CRITICAL" else 0
+    output = result.to_dict()
+    for severity in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
+        for finding in output.get(severity, []):
+            finding["remediation"] = finding.get("remediation") or ""
+
+    highest_severity = result.highest_severity
+    output.update(
+        highest_severity=highest_severity,
+        ai_insight=result.ai_insight or None,
+        compliance_alerts=result.compliance_alerts or [],
+    )
+    print(json.dumps(output, default=str, indent=2))
+    return 1 if highest_severity == "CRITICAL" else 0
 
 
 if __name__ == "__main__":
